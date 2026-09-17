@@ -1,0 +1,30 @@
+# blocklist.txt — hard stop list for the shared-pool distiller.
+#
+# Read by tools/memshare_distill.py. Anything matching is discarded before it
+# reaches the shared pool, no matter what the judge model decided. This is
+# defence in depth: the model is asked to redact, and then this list verifies it.
+#
+#   cp config/blocklist.example.txt ~/.deepmemo/blocklist.txt
+#   # or point DEEPMEMO_BLOCKLIST_FILE somewhere else
+#
+# Format: one Python regex fragment per line, '#' comments allowed. Your
+# fragments are OR'ed on top of BUILTIN_BLOCK (email / phone / long digit runs /
+# api-key shapes), which always applies and does not need to be repeated here.
+#
+# WHY THIS FILE IS NOT IN THE REPO
+# Same reason as profile_redact: a blocklist is a list of exactly the strings you
+# refuse to publish, so publishing it defeats the purpose. Ours once contained a
+# real person's name and a full vocabulary of their business - and it shipped.
+# See docs/LESSONS.md, "Never hardcode a private wordlist".
+#
+# What to put here (your own values, these are shapes not contents):
+#   - real names, nicknames, handles of anyone in the fleet
+#   - tenant / space ids and internal agent codenames
+#   - domain vocabulary specific to your business, because a "general operating
+#     habit" phrased in your jargon is not general to anyone else
+#   - internal hostnames, service unit names, ticket id formats
+#
+# Examples of the FORM (replace them):
+# \bacme\b
+# \btenant-(alpha|beta)\b
+# \bTICKET-\d{4,}\b

@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# deployment-specific wordlists — never commit (they ARE the private data)
+config/*.txt
+!config/*.example.txt
+
+# runtime state — never commit
+*.log
+*.jsonl
+space_tokens.json
+.admin_token
+.deepmemory_token
+qdrant_storage/
+snapshots/
+profiles/
+miles/incoming/
+logs/

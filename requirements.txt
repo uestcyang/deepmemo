@@ -1,0 +1,16 @@
+# Memory service (server/service.py) — this is all you need to run the store.
+fastapi>=0.110
+uvicorn>=0.27
+httpx>=0.26
+pydantic>=2.0
+
+# Vector store: qdrant is a separate binary/container, not a pip package.
+#   docker run -p 6333:6333 qdrant/qdrant
+# or grab a release binary and point it at server/qdrant_config.yaml
+
+# Embedding backend (embedding/emb_server.py). ONLY needed if you self-host
+# embeddings; any OpenAI-compatible /v1/embeddings endpoint works instead.
+# torch is large — install it separately with the right CUDA/CPU wheel.
+#   torch>=2.0
+#   sentence-transformers>=2.2
+#   numpy

@@ -1,0 +1,7 @@
+storage:
+  storage_path: ~/.deepmemo/qdrant_storage
+  snapshots_path: ~/.deepmemo/snapshots
+service:
+  host: 127.0.0.1
+  http_port: 6333
+telemetry_disabled: true

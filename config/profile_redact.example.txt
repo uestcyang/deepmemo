@@ -1,0 +1,36 @@
+# profile_redact.txt — topics that must NEVER reach the profile distiller.
+#
+# Copy this file to the path below and edit it. It is read by
+# tools/distill_profile.py; there is no default list in the source.
+#
+#   cp config/profile_redact.example.txt ~/.deepmemo/profile_redact.txt
+#   # or point DEEPMEMO_PROFILE_REDACT_FILE somewhere else
+#
+# Format: one Python regex fragment per line. Blank lines and lines starting
+# with '#' are ignored. All fragments are OR'ed together, case-insensitive.
+# Any turn matching this is dropped before it is sent to the profile model.
+#
+# WHY THIS FILE IS NOT IN THE REPO
+# A redaction list is, by construction, a list of exactly the things you do not
+# want published. Committing a filled-in one publishes them. We shipped a real
+# one by accident once - see docs/LESSONS.md, "Never hardcode a private
+# wordlist". Keep your copy out of version control (.gitignore already covers
+# config/*.txt) and off any machine you do not control.
+#
+# WHY IT IS NEEDED AT ALL
+# Deleting a turn from the store is not enough. The distiller runs on a timer
+# over the whole history, so anything still reachable in the audit chain gets
+# re-summarised into the profile on the next run. The filter has to sit in
+# front of the model, not behind it.
+#
+# Typical categories worth redacting (write your own terms, these are only hints):
+#   - health: diagnoses, medications, procedures, anything about a family member
+#   - legal / financial: case numbers, account details, disputes
+#   - relationships: names of family, partners, children
+#   - employer-confidential: client names, unreleased products
+#   - anything the user has explicitly asked you to forget
+#
+# Examples of the FORM (deliberately generic - replace them):
+# \b(diagnosis|prescription|biopsy)\b
+# \bcase\s*no\.?\s*\d+
+# my (wife|husband|partner|kid|son|daughter)
