@@ -1445,19 +1445,29 @@ async def history(request: Request, space: str = "shared", subject: str = "",
     if not subject or not slot:
         raise HTTPException(400, "subject and slot required")
     fk = f"{_normalize_kv(subject)}::{_normalize_kv(slot)}"
-    body = {"limit": 200, "with_payload": True, "with_vector": False,
-            "filter": {"must": [{"key": "fact_key", "match": {"value": fk}}]}}
-    r = await _qdrant("POST", f"/collections/{col}/points/scroll", body)
-    pts = r.get("result", {}).get("points", [])
-    # v3.2: 把该 key 的变更记录(transition, 经 about_key 关联)合并进 timeline
-    try:
-        r2 = await _qdrant("POST", f"/collections/{col}/points/scroll",
-                           {"limit": 100, "with_payload": True, "with_vector": False,
-                            "filter": {"must": [{"key": "about_key",
-                                                 "match": {"value": fk}}]}})
-        pts += r2.get("result", {}).get("points", [])
-    except Exception:
-        pass  # 旧库无 about_key 索引也不该让 /history 挂
+    pts = []
+
+    async def scroll(field: str, limit: int):
+        body = {"limit": limit, "with_payload": True, "with_vector": False,
+                "filter": {"must": [{"key": field, "match": {"value": fk}}]}}
+        while True:
+            try:
+                r = await _qdrant("POST", f"/collections/{col}/points/scroll", body)
+            except Exception:
+                # 旧库可能没有 about_key 索引。翻页失败则报错,避免返回不完整的历史。
+                if field == "about_key" and "offset" not in body:
+                    return
+                raise
+            page = r.get("result", {})
+            pts.extend(page.get("points", []))
+            offset = page.get("next_page_offset")
+            if offset is None:
+                return
+            body["offset"] = offset
+
+    # Qdrant 按点 ID 翻页,最新的事实也可能在后面的页。两路都读完再按时间排序。
+    await scroll("fact_key", 200)
+    await scroll("about_key", 100)
     pts.sort(key=lambda p: p["payload"].get("valid_from") or 0)
     out = [{"id": p["id"], "status": p["payload"].get("status"),
             "text": p["payload"].get("text", ""),
