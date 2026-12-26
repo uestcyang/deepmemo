@@ -75,6 +75,24 @@ degradation is counted and exposed on `/health`. Embedding failure is the one
 exception: it stays fail-closed (`EmbeddingDown`), because a hash fallback would
 silently poison the vector space.
 
+## Using recalled facts
+
+A keyed record marked `current` is the stored version that has not been
+superseded. A live service can change after that record was written. When
+a decision depends on present conditions, check the system that owns the
+state and retain the observation time. For example, use the receiving
+service's receipt to confirm delivery. A note that someone started a job
+only establishes that it was started.
+
+The plugin fetches repeated queries again so a correction, or a newly
+available result after an empty search, can be seen on the next turn.
+It displays the source and recorded time when available. Similarity measures
+how closely the query matches the text. Repeated retrieval adds no independent
+evidence. If versions conflict, check the original records before acting.
+
+Run the client regressions with `python -B tests/test_plugin_recall.py`.
+These tests use synthetic memories and require no live memory service.
+
 ## Quick start
 
 ```bash

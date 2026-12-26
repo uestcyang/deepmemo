@@ -56,7 +56,8 @@ See `docs/LESSONS.md` §5 and `tools/audit_orphan_retired.py`.
 
 ### Status semantics
 
-- **`current`** — a keyed fact that is true now. At most one per `fact_key`.
+- **`current`** — a keyed record with no recorded supersession in its space.
+  At most one per `fact_key`. This status alone cannot verify a live condition.
 - **`episodic`** — unkeyed. The event log. Never superseded, only deduplicated.
 - **`transition`** — a change record written automatically on supersession.
   `fact_key=None` (must never itself be superseded), `about_key` points at the
@@ -143,10 +144,39 @@ Three properties matter more than the retrieval:
 1. **Never raises into the agent loop.** Every network call is guarded.
 2. **Never blocks the turn.** Writes go to a bounded queue drained by a daemon
    thread; a full queue drops rather than waits.
-3. **Renders a dashboard, not a dump.** Each hit is labelled with kind,
-   freshness, source instance, relevance, and in-process hit count. Multiple
-   live versions of one `fact_key` are explicitly flagged as conflicting instead
-   of being listed and hoped about.
+3. **Preserves the evidence for each hit.** The dashboard shows the source,
+   timestamp, recorded status and cosine similarity. Similarity measures query
+   relevance. Repeated retrieval adds no factual confidence. Treat transitions,
+   retired records and distilled profiles as historical context.
+
+Every nonempty query fetches fresh results, including after a miss. The two
+retrieval lanes collapse duplicate records using full text, identity and origin.
+Distinct versions of a slot are flagged before display quotas are applied.
+Check the original sources and current evidence to resolve a disagreement.
+Wording, rank and timestamps alone cannot settle it.
+
+Initialize a separate provider per identity. Pass the real session ID to
+`initialize`. If the ID becomes known later, call `initialize` again with that
+ID before issuing reads and writes. An incoming callback cannot select the
+bound session. A note whose metadata includes a different `session_id` is
+discarded. For callbacks without an ID, drain the old callbacks before
+switching sessions or keep one provider per session. Call `shutdown()` when
+retiring a provider so its writer can exit after processing queued items.
+
+Bind one identity for the lifetime of a provider. Calling `initialize` again with the
+same identity supports a new session and resets hit counts, pending feedback and
+the 60-second profile cache. After initialization, callbacks with a different
+explicit session ID are ignored. A change of user, home, instance, space, token
+or server disables that provider because some callbacks have no session ID.
+Create a new provider for the new identity. The server still authorizes requests
+against its token binding, including access to the shared recall lane.
+
+Late responses from earlier sessions are discarded, including responses to
+legacy direct calls. Only the newest concurrent profile request can populate
+the cache. A failed refresh leaves the profile out of the prompt. If status
+fields disagree, historical markers take precedence and ambiguous state is
+flagged for review. Each queued write keeps its original identity and a JSON
+snapshot of its data. Invalid JSON drops only that write.
 
 A noise gate keeps pure greetings, placeholders and very short contentless turns
 out of the store — the main pollution source for "everything goes in, so

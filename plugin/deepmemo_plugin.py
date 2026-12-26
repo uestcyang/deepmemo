@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import queue
@@ -100,14 +101,18 @@ class DeepMemoryProvider(MemoryProvider):
         self._instance = os.getenv("DEEPMEMO_INSTANCE", "")  # set from profile in initialize()
         self._space = "shared"  # set from <agent_home>/.deepmemory_space in initialize()
         self._token = ""        # v3.9: <agent_home>/.deepmemory_token,服务端 token→space 物理绑定
-        self._token_path = ""
         self._user_id = ""
         self._session_id = ""
         self._agent_context = "primary"
-        self._q: "queue.Queue[Optional[dict]]" = queue.Queue(maxsize=500)
+        self._q: "queue.Queue[Optional[tuple]]" = queue.Queue(maxsize=500)
         self._worker: Optional[threading.Thread] = None
-        self._recall_cache: Dict[str, str] = {}
-        self._hit_counts: Dict[str, int] = {}   # VISTA 访问史:本进程内每条记忆被召回次数
+        self._context_lock = threading.RLock()
+        self._context = None
+        self._generation = 0
+        self._bound_identity = None
+        self._disabled = False
+        self._profile_request = 0
+        self._hit_counts: Dict[bytes, int] = {}
         self._profile_cache: Optional[str] = None
         self._profile_ts: float = 0.0
         # v3.7 MILES(arXiv:2607.06974)选择头立项——三元组埋点状态(纯旁路)
@@ -126,42 +131,70 @@ class DeepMemoryProvider(MemoryProvider):
 
     def is_available(self) -> bool:
         # No network here — just need a URL configured.
-        return bool(self._url)
+        return bool(self._url) and not self._disabled
 
     def _hdrs(self) -> Optional[dict]:
         """v3.9: 每个请求都带本实例的 mem token(服务端据此锁池)。"""
         return {"X-Mem-Token": self._token} if self._token else None
 
+    def _select_context(self, session_id: str = "", *, reset: bool = False) -> Optional[int]:
+        """Once initialized, only initialize() can change the session binding."""
+        if self._disabled:
+            return None
+        if session_id and session_id != self._session_id:
+            if self._bound_identity is not None:
+                return None
+            self._session_id = session_id  # standalone provider without host initialization
+        context = (self._session_id, self._user_id, self._space, self._instance,
+                   self._agent_context, self._url, self._token)
+        if reset or context != self._context:
+            self._generation += 1
+            self._context = context
+            self._hit_counts.clear()
+            self._profile_cache = None
+            self._profile_ts = 0.0
+            self._miles_pending.clear()
+            self._miles_last_event = self._miles_last_arm = ""
+            self._memcon_state = None
+        return self._generation
+
     def initialize(self, session_id: str, **kwargs) -> None:
-        self._session_id = session_id or ""
-        self._user_id = kwargs.get("user_id") or kwargs.get("user_id_alt") or ""
-        self._agent_context = kwargs.get("agent_context", "primary")
-        ident = kwargs.get("agent_identity")
-        if not self._instance:
-            self._instance = ident or "default"
-        # Per-instance memory space: a marker file gives this bot its OWN
-        # collection (hard isolation). Absent -> "shared".
-        hh = kwargs.get("agent_home") or os.path.expanduser("~/.deepmemo")
+        with self._context_lock:
+            if self._disabled:
+                return
+            home = os.path.realpath(kwargs.get("agent_home") or os.path.expanduser("~/.deepmemo"))
+            instance = os.getenv("DEEPMEMO_INSTANCE") or kwargs.get("agent_identity") or "default"
+            user = kwargs.get("user_id") or kwargs.get("user_id_alt") or ""
+            space = self._marker(home, ".deepmemory_space") or "shared"
+            token = self._marker(home, ".deepmemory_token")
+            identity = (home, instance, user, space, token, self._url)
+            if self._bound_identity is not None and identity != self._bound_identity:
+                # Hooks without a SID cannot distinguish a late callback from a
+                # new owner. Retire this provider and let the host make a new one.
+                self._select_context(reset=True)
+                self._disabled = True
+                self._context = self._bound_identity = None
+                self._user_id = self._session_id = self._space = self._token = ""
+                self._miles_path = self._memcon_path = ""
+                logger.warning("deepmemory identity changed; a new provider is required")
+                return
+            self._bound_identity = identity
+            self._instance, self._user_id = instance, user
+            self._session_id = session_id or ""
+            self._agent_context = kwargs.get("agent_context", "primary")
+            self._space, self._token = space, token
+            self._select_context(reset=True)
+            self._start_worker(home)
+
+    @staticmethod
+    def _marker(home: str, name: str) -> str:
         try:
-            marker = os.path.join(hh, ".deepmemory_space")
-            if os.path.isfile(marker):
-                with open(marker, "r", encoding="utf-8") as f:
-                    val = f.read().strip()
-                if val:
-                    self._space = val
-        except Exception:
-            pass
-        # v3.9 token→space 服务端物理绑定:带 token 的连接在服务端被锁死到绑定
-        # 池,本地 space 标记从此只是参考信息(留作双保险与日志)。
-        try:
-            tp = os.path.join(hh, ".deepmemory_token")
-            if os.path.isfile(tp):
-                with open(tp, "r", encoding="utf-8") as f:
-                    tv = f.read().strip()
-                if tv:
-                    self._token, self._token_path = tv, tp
-        except Exception:
-            pass
+            with open(os.path.join(home, name), "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except (OSError, UnicodeError):
+            return ""
+
+    def _start_worker(self, hh: str) -> None:
         # v3.7 MILES 埋点 sink:<agent_home>/miles/<instance>.jsonl(append-only)。
         # 建不了目录就静默关闭埋点——绝不因遥测影响记忆主路。
         try:
@@ -190,8 +223,8 @@ class DeepMemoryProvider(MemoryProvider):
                 self._q.task_done()
                 break
             try:
-                _http_post(f"{self._url}/store", item, self.STORE_TIMEOUT,
-                           headers=self._hdrs())
+                url, headers, payload = item
+                _http_post(url, payload, self.STORE_TIMEOUT, headers=headers)
             except Exception:
                 pass
             finally:
@@ -218,34 +251,51 @@ class DeepMemoryProvider(MemoryProvider):
                  extra: Optional[dict] = None) -> None:
         text = (text or "").strip()
         # skip empties / non-primary contexts (cron/flush would corrupt memory)
-        if not text or self._agent_context not in ("primary", ""):
+        if not text:
             return
         if self._is_noise(text):
             return
         if len(text) > 4000:
             text = text[:4000]
-        payload = {
-            "text": text, "space": self._space,
-            "instance": self._instance, "machine": self._machine,
-            "user_id": self._user_id, "session_id": self._session_id,
-            "role": role, "kind": kind, "metadata": metadata or {},
-        }
-        if extra:
-            payload.update(extra)   # v3.3: top-level StoreReq fields (verified/confidence)
+        with self._context_lock:
+            if self._disabled or self._agent_context not in ("primary", ""):
+                return
+            payload = {
+                "text": text, "space": self._space,
+                "instance": self._instance, "machine": self._machine,
+                "user_id": self._user_id, "session_id": self._session_id,
+                "role": role, "kind": kind, "metadata": metadata or {},
+            }
+            if extra:
+                payload.update(extra)
+            # Freeze nested metadata before returning to a caller that may reuse
+            # it. Invalid JSON fails closed for this write only.
+            try:
+                snapshot = json.loads(json.dumps(payload, allow_nan=False))
+            except Exception:
+                return
+            # Some hosts attach the originating session only to note metadata.
+            # Validate the frozen value so later mutations cannot change it.
+            meta = snapshot.get("metadata")
+            if not isinstance(meta, dict):
+                return
+            if "session_id" in meta and meta["session_id"] != self._session_id:
+                return
+            item = (f"{self._url}/store", self._hdrs(), snapshot)
         try:
-            self._q.put_nowait(payload)
+            self._q.put_nowait(item)
         except queue.Full:
             pass
 
     # -- capture hooks -------------------------------------------------------
     def sync_turn(self, user_content: str, assistant_content: str, *,
                   session_id: str = "", messages: Optional[List[Dict[str, Any]]] = None) -> None:
-        if session_id:
-            self._session_id = session_id
-        self._miles_on_turn(  # v3.12 action-grounded shadow;内部全吞异常
-            user_content, assistant_content, messages=messages)
-        self._enqueue(user_content, role="user", kind="turn")
-        self._enqueue(assistant_content, role="assistant", kind="turn")
+        with self._context_lock:
+            if self._select_context(session_id) is None:
+                return
+            self._miles_on_turn(user_content, assistant_content, messages=messages)
+            self._enqueue(user_content, role="user", kind="turn")
+            self._enqueue(assistant_content, role="assistant", kind="turn")
 
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[Dict[str, Any]] = None) -> None:
@@ -256,21 +306,20 @@ class DeepMemoryProvider(MemoryProvider):
                           extra={"verified": True, "confidence": "high"})
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
-        self._enqueue(f"[委派] {task}\n[结果] {result}", role="delegation", kind="turn")
+        with self._context_lock:
+            if self._select_context(kwargs.get("session_id")) is not None:
+                self._enqueue(f"[委派] {task}\n[结果] {result}", role="delegation", kind="turn")
 
     # -- recall / injection --------------------------------------------------
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        # Corrections can arrive through any writer. A query, including a miss,
+        # can have a different answer on the very next turn.
         q = (query or "").strip()
         if not q:
+            with self._context_lock:
+                self._select_context(session_id)
             return ""
-        if q in self._recall_cache:
-            return self._recall_cache[q]
-        block = self._recall(q)
-        # tiny LRU-ish cap
-        if len(self._recall_cache) > 64:
-            self._recall_cache.clear()
-        self._recall_cache[q] = block
-        return block
+        return self._recall(q, session_id=session_id)
 
     # VISTA(2606.30005): 把记忆状态摊给模型看(类型/新鲜度/来源/相关度/可寻址),
     # 让它自己判 keep/trust/discount —— 不再黑箱塞一坨 text[:240]。
@@ -283,6 +332,7 @@ class DeepMemoryProvider(MemoryProvider):
             dt = time.time() - time.mktime(time.strptime(ts_iso, "%Y-%m-%dT%H:%M:%S"))
         except Exception:
             return (ts_iso or "")[:10] or "?"
+        if dt < 0:     return "时间在未来，待核对"
         if dt < 3600:  return "刚刚"
         if dt < 86400: return f"{int(dt // 3600)}小时前"
         d = dt / 86400.0
@@ -313,94 +363,129 @@ class DeepMemoryProvider(MemoryProvider):
             return "他说过"
         return "记忆"
 
+    _RECALL_GUIDANCE = (
+        "current 仅表示库内未被取代，非实时核验。历史记录和画像可能过期。"
+        "相似度是检索的余弦相似度，不是置信概率。重复命中不增加事实可信度。"
+        "同一槽位的不同版本可能冲突。核对原始来源、时间和当前证据，不凭措辞、排序或时间自动判定哪条正确。"
+        "无法核实时说明不确定。"
+    )
+
+    @staticmethod
+    def _metadata(hit: dict) -> dict:
+        # Older responses can carry status, source and time only inside payload.
+        raw = hit.get("payload") or {}
+        p = dict(raw)
+        p.update({k: v for k, v in hit.items() if k != "payload" and v not in (None, "")})
+        # A flattened "current" must not revive a historical payload, including
+        # legacy change records whose only history marker is their role or kind.
+        statuses = {row.get("status") for row in (hit, raw) if row.get("status")}
+        kinds = {row.get(field) for row in (hit, raw) for field in ("kind", "role")}
+        if "retired" in statuses or p.get("retired_at") or p.get("retired_by"):
+            p["status"] = "retired"
+        elif "transition" in statuses or "transition" in kinds:
+            p["status"] = "transition"
+        elif len(statuses) > 1 or ("current" in statuses and "relation" in kinds):
+            p["status"] = "conflict"
+        if not p.get("fact_key") and p.get("subject") and p.get("slot") and (
+                p.get("status") not in ("transition", "relation")):
+            p["fact_key"] = f"{p['subject']}::{p['slot']}"
+        return p
+
+    @staticmethod
+    def _slot(p: dict) -> tuple:
+        return ("common" if p.get("common") else p.get("space"), p.get("fact_key"))
+
+    @classmethod
+    def _record_key(cls, h: dict) -> tuple:
+        p = cls._metadata(h)
+        # Two lanes can return the same record at different scores. Preserve
+        # independently sourced versions, including those with identical text.
+        return (cls._slot(p), p.get("id"), p.get("text"), p.get("status"),
+                p.get("ts_iso"), p.get("instance"), p.get("machine"),
+                p.get("role"), p.get("kind"))
+
+    @classmethod
+    def _hit_id(cls, hit: dict) -> bytes:
+        # Never retain the complete recalled text in the session counter.
+        key = json.dumps(cls._record_key(hit), separators=(",", ":"))
+        return hashlib.sha256(key.encode()).digest()
+
+    def _eligible_hits(self, hits):
+        seen, counts, pool = set(), {}, []
+        for h in hits:
+            try:
+                score = h.get("score")
+                if (type(score) not in (float, int) or not math.isfinite(score)
+                        or not self.RECALL_MIN_SCORE <= score <= 1.000001):
+                    continue
+                if not isinstance(h.get("text"), str) or not h["text"].strip():
+                    continue
+                p = self._metadata(h)
+                if any(p.get(k) is not None and not isinstance(p[k], str)
+                       for k in ("role", "status", "ts_iso", "instance", "machine", "fact_key")):
+                    continue
+                key = self._record_key(h)
+                if key in seen:
+                    continue
+                seen.add(key)
+                slot = key[0]
+                if slot[1]:
+                    counts[slot] = counts.get(slot, 0) + 1
+                pool.append((h, slot))
+            except (TypeError, ValueError, AttributeError, OverflowError):
+                # Fail closed for malformed records without losing valid peers.
+                continue
+        # Track conflicts before the display quota can hide another version.
+        return [dict(h, _multiple=True) if counts.get(slot, 0) > 1 else h
+                for h, slot in pool]
+
     def _format_recall(self, hits: List[Dict[str, Any]], dropped: int = 0) -> str:
-        """召回结果 → 带 类型·新鲜度·来源·相关度·可寻址ID 的记忆仪表盘。
-        任何异常都退回旧式扁平列表,绝不 raise 进 agent 循环。
-        dropped = 上游分池配额落选数,计入"被过滤未展示"的诚实计数。"""
-        try:
-            lines, seen, i = [], set(), 0
-            shown_chars, filtered = 0, dropped
-            # v3.2 (A-TMA): 同槽位(fact_key)多条同现 = 冲突,显式标⚡摊给模型,
-            # 别赌它自己看出来。生产注入路径 supersession 保证单 current,⚡是
-            # 手动 include_retired / 双 current 异常时的保险层。
-            fk_count: Dict[str, int] = {}
-            for h in hits:
-                fk = (h.get("payload") or {}).get("fact_key") or h.get("fact_key")
-                if fk:
-                    fk_count[fk] = fk_count.get(fk, 0) + 1
-            # Qwen3-Embedding-0.6B 真实 cosine:绝对地板 + 真实相似度呈现。
-            # 服务端按 score 降序返回,hits[0] 即本轮最强。
-            smax = max((h.get("score") or 0) for h in hits) if hits else 0.0
-            eff_floor = self.RECALL_MIN_SCORE
-            weak_round = 0 < smax < self.RECALL_WEAK_MAX
-            for h in hits:
-                score = h.get("score") or 0
-                if score < eff_floor:
-                    filtered += 1
-                    continue
-                text = (h.get("text") or "").strip().replace("\n", " ")
-                if not text:
-                    continue
-                if text[:60] in seen:
-                    filtered += 1
-                    continue
-                seen.add(text[:60])
-                p = h.get("payload") or {}
-                if not p.get("role") and h.get("role"):   # payload 缺 role 时回退顶层,防旧数据误判类型
-                    p = {**p, "role": h.get("role")}
-                i += 1
-                typ = self._mem_type(p, text)
-                age = self._fmt_age(h.get("ts_iso") or p.get("ts_iso") or "")
-                who = p.get("instance") or h.get("instance") or "?"
-                mach = p.get("machine") or ""
-                src = f"{who}@{mach}" if mach else who
-                cur = " · ✓当前事实" if h.get("status") == "current" else ""
-                fk = p.get("fact_key") or h.get("fact_key")
-                if fk and fk_count.get(fk, 0) >= 2:
-                    cur += " · ⚡同槽多版本(冲突,以✓当前/最新为准)"
-                # VISTA 访问史:反复召回=持续相关,是「该采信」的强信号
-                fp = text[:60]
-                n_hit = self._hit_counts.get(fp, 0) + 1
-                self._hit_counts[fp] = n_hit
-                recur = f" · ↻本会话第{n_hit}次" if n_hit > 1 else ""
-                # 截断诚实化:纠正/交接给足额度(最不该被截断),其余摘要并标全文长度
-                cap = 500 if typ in ("纠正", "交接") else 300
-                if len(text) > cap:
-                    body = text[:cap] + f"…〖全文{len(text)}字·此处摘前{cap}〗"
-                else:
-                    body = text
-                shown_chars += len(body)
-                rel = int(round(100 * score))   # 真实 cosine 相似度(绝对),非相对本轮最强
-                lines.append(f"[M{i}] {typ} · {age} · {src} · 相关{rel}%{cur}{recur}\n     {body}")
-                if i >= self.MAX_RECALL:
-                    break
-            if not lines:
+        """Keep provenance and uncertainty visible even for the direct render path."""
+        with self._context_lock:
+            if self._select_context() is None:
                 return ""
-            meta = f"⟨本轮召回 {i} 条 · 约 {shown_chars} 字"
-            if filtered:
-                meta += f" · 另有 {filtered} 条因低相关/重复被过滤未展示"
-            if weak_round:
-                meta += " · ⚠本轮最强匹配也偏弱(近噪声),仅供参考、勿强行采信"
-            meta += "⟩"
-            return ("## 🧠 记忆仪表盘（跨实例长期记忆；每条标 类型·新鲜度·来源·相关度·命中史——"
-                    "把记忆状态摊给你、由你自己判断取舍,别不加辨别地照搬,也别瞎猜他的习惯。"
-                    "「相关%」= 该条与当前消息的 embedding 余弦相似度(绝对值,越高越贴题;"
-                    "≥60% 强相关、40–60% 中等、<40% 谨慎)）\n"
-                    + "\n".join(lines)
-                    + f"\n{meta}"
-                    + "\n—— 采信序:纠正>偏好>他说过;「✓当前事实」经 supersession 确认最新未被取代、优先;"
-                    "「变更」=槽位改动记录(何时由何改为何),答\"之前是啥/何时换的\"认它;"
-                    "「↻多次召回」=持续相关可加权;「相关」低或标「N天/周/月前」的旧记忆谨慎对待 ——")
-        except Exception:
-            out = []
-            for h in hits[:self.MAX_RECALL]:
-                if (h.get("score") or 0) < self.RECALL_MIN_SCORE:
-                    continue
-                t = (h.get("text") or "").strip().replace("\n", " ")
-                if t:
-                    out.append(f"- ({h.get('instance', '')} {h.get('ts_iso', '')}) {t[:240]}")
-            return ("## 关于这位用户的长期记忆（来自历次跨实例交互，供你更懂他的意图）\n"
-                    + "\n".join(out)) if out else ""
+            return self._render_recall(hits, dropped)
+
+    def _render_recall(self, hits, dropped):
+        eligible = self._eligible_hits(hits)
+        shown = eligible[:self.MAX_RECALL]
+        if not shown:
+            return ""
+        lines = []
+        for i, h in enumerate(shown, 1):
+            p = self._metadata(h)
+            text = h["text"].strip().replace("\n", " ")
+            typ = self._mem_type(p, text)
+            ts = p.get("ts_iso") or "时间未知"
+            if p.get("ts_iso") and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", ts):
+                ts = f"{ts}（{self._fmt_age(ts)}）"
+            src = p.get("instance") or "来源未知"
+            if p.get("machine"):
+                src = f"{src}@{p['machine']}"
+            if p.get("common"):
+                src = f"common/{src}"
+            status = p.get("status") or "状态未知"
+            label = {"current": "current（库内未被取代，非实时核验）",
+                     "retired": "历史记录（retired，已退役）",
+                     "conflict": "历史记录（状态冲突，待核对）",
+                     "transition": "历史变更（transition）"}.get(status, f"历史记录（{status}）")
+            if h.get("_multiple") and p.get("fact_key"):
+                label += f" · ⚡同槽多版本（{p['fact_key']}，待核对）"
+            key = self._hit_id(h)
+            count = self._hit_counts.get(key, 0) + 1
+            self._hit_counts[key] = count
+            recur = f" · ↻本会话第{count}次" if count > 1 else ""
+            cap = 500 if typ in ("纠正", "交接") else 300
+            if len(text) > cap:
+                text = f"{text[:cap-80]}…〖全文{len(text)}字，省略中段〗{text[-80:]}"
+            lines.append(f"[M{i}] {typ} · {ts} · {src} · 相似度 {h['score']} · "
+                         f"{label}{recur}\n     {text}")
+        omitted = dropped + len(hits) - len(shown)
+        if omitted:
+            lines.append(f"另有 {omitted} 条未展示。")
+        if max(h["score"] for h in shown) < self.RECALL_WEAK_MAX:
+            lines.append("本轮匹配偏弱，仅供参考。")
+        return "## 长期记忆\n" + self._RECALL_GUIDANCE + "\n" + "\n".join(lines)
 
     # AgenticSTS(arXiv:2607.02255)分池配额召回:旧单池 top-5 下,海量"他说过"
     # 会把分数略低但更该进来的 纠正/偏好/交接 挤出仪表盘(而那正是采信序的头部)。
@@ -542,7 +627,7 @@ class DeepMemoryProvider(MemoryProvider):
 
     @staticmethod
     def _miles_fp(text: str) -> str:
-        return hashlib.sha1((text or "")[:200].encode("utf-8", "ignore")).hexdigest()[:16]
+        return hashlib.sha1((text or "").encode("utf-8", "ignore")).hexdigest()[:16]
 
     def _miles_emit(self, rec: dict) -> None:
         if not self._miles_path:
@@ -703,24 +788,23 @@ class DeepMemoryProvider(MemoryProvider):
                     t = (h.get("text") or "").strip()
                     if not t:
                         continue
-                    cid = self._miles_fp(t)
+                    cid = self._hit_id(h).hex()[:16]
                     if cid in cand_seen:
                         lane_of[cid] = "both"
                         continue
                     lane_of[cid] = lane
-                    p = h.get("payload") or {}
+                    p = self._metadata(h)
                     cand_seen[cid] = {
                         "id": cid,
                         "score": round(h.get("score") or 0, 4),
                         "kind": p.get("kind") or h.get("kind"),
                         "role": p.get("role") or h.get("role"),
-                        "status": h.get("status") or p.get("status"),
+                        "status": p.get("status"),
                         "typ": self._hit_type(h),
                         "age_d": self._miles_age_days(
                             h.get("ts_iso") or p.get("ts_iso") or ""),
                         "fk": bool(p.get("fact_key") or h.get("fact_key")),
-                        "nhit": self._hit_counts.get(
-                            t.replace("\n", " ")[:60], 0),
+                        "nhit": self._hit_counts.get(self._hit_id(h), 0),
                         "txt": t.replace("\n", " ")[:self.MILES_CAND_CAP],
                     }
                     rubric = self._miles_adoption_rubric(h)
@@ -730,7 +814,7 @@ class DeepMemoryProvider(MemoryProvider):
             sel_rubrics: Dict[str, dict] = {}
             for rank, h in enumerate(merged, 1):
                 t = (h.get("text") or "").strip()
-                cid = self._miles_fp(t)
+                cid = self._hit_id(h).hex()[:16]
                 sel_texts[cid] = t[:1000]
                 rubric = self._miles_adoption_rubric(h)
                 if rubric:
@@ -821,19 +905,24 @@ class DeepMemoryProvider(MemoryProvider):
         except Exception:
             pass
 
-    def _recall(self, query: str) -> str:
+    def _recall(self, query: str, *, session_id: str = "") -> str:
+        with self._context_lock:
+            generation = self._select_context(session_id)
+            if generation is None:
+                return ""
+            space, url, headers = self._space, self._url, self._hdrs()
         lanes = {
             "main": {"query": query, "limit": self.RECALL_MAIN_LIMIT,
-                     "space": self._space},
-            "curated": {"query": query, "limit": 4, "space": self._space,
+                     "space": space},
+            "curated": {"query": query, "limit": 4, "space": space,
                         "kinds": ["preference", "handoff"]},
         }
         hits: Dict[str, list] = {}
 
         def _fetch(tag: str, payload: dict) -> None:
-            r = _http_post(f"{self._url}/recall", payload, self.RECALL_TIMEOUT,
-                           headers=self._hdrs())
-            hits[tag] = (r or {}).get("results", []) or []
+            r = _http_post(f"{url}/recall", payload, self.RECALL_TIMEOUT, headers=headers)
+            if isinstance(r, dict) and isinstance(r.get("results"), list):
+                hits[tag] = r["results"]
 
         threads = [threading.Thread(target=_fetch, args=(t, p), daemon=True)
                    for t, p in lanes.items()]
@@ -841,7 +930,13 @@ class DeepMemoryProvider(MemoryProvider):
             t.start()
         for t in threads:
             t.join(self.RECALL_TIMEOUT + 0.5)
-        arm = self._memcon_pick()   # v3.11 MemCon-B:选臂(关闭/异常=baseline)
+        with self._context_lock:
+            if generation != self._select_context():
+                return ""
+            return self._finish_recall(query, hits)
+
+    def _finish_recall(self, query: str, hits: dict) -> str:
+        arm = self._memcon_pick()
         merged, dropped = self._quota_merge(hits.get("main") or [],
                                             hits.get("curated") or [], arm)
         self._miles_log_recall(query, hits, merged, dropped,
@@ -851,10 +946,7 @@ class DeepMemoryProvider(MemoryProvider):
         return self._format_recall(merged, dropped=dropped)
 
     def _hit_type(self, h: dict) -> str:
-        p = h.get("payload") or {}
-        if not p.get("role") and h.get("role"):
-            p = {**p, "role": h.get("role")}
-        return self._mem_type(p, (h.get("text") or "").strip().replace("\n", " "))
+        return self._mem_type(self._metadata(h), (h.get("text") or "").strip().replace("\n", " "))
 
     def _quota_merge(self, main: list, curated: list, arm: Optional[dict] = None):
         """双池合并(去重+过地板)→ 类型配额选席 → 按分数降序。返回 (选中, 落选数)。
@@ -862,16 +954,7 @@ class DeepMemoryProvider(MemoryProvider):
         地板、MAX_RECALL、保底逻辑、输出按分数降序展示——全部不动。"""
         if not isinstance(arm, dict):
             arm = self.MEMCON_ARMS[0]
-        seen, pool = set(), []
-        for h in main + curated:
-            t = (h.get("text") or "").strip()
-            if not t or (h.get("score") or 0) < self.RECALL_MIN_SCORE:
-                continue
-            fp = t[:60]
-            if fp in seen:
-                continue
-            seen.add(fp)
-            pool.append(h)
+        pool = self._eligible_hits(main + curated)
         pool.sort(key=lambda x: -(x.get("score") or 0))
         quotas = dict(arm.get("quotas") or self.RECALL_QUOTAS)
         picked, rest = [], []
@@ -889,11 +972,9 @@ class DeepMemoryProvider(MemoryProvider):
                                          or (h.get("payload") or {}).get("ts_iso") or "")
                 return (d if d is not None else 1e9, -(h.get("score") or 0))
             rest.sort(key=_age_key)
-        elif fill == "nhit":        # 余位偏「本会话反复被召回」:持续相关加权
-            rest.sort(key=lambda h: (
-                -self._hit_counts.get(
-                    ((h.get("text") or "").strip().replace("\n", " "))[:60], 0),
-                -(h.get("score") or 0)))
+        elif fill == "nhit":        # Retrieval policy only. Repetition cannot verify a claim.
+            rest.sort(key=lambda h: (-self._hit_counts.get(self._hit_id(h), 0),
+                                     -(h.get("score") or 0)))
         for h in rest:  # 余位按臂的排序键补满(score 臂=旧行为,零回归)
             if len(picked) >= self.MAX_RECALL:
                 break
@@ -903,93 +984,102 @@ class DeepMemoryProvider(MemoryProvider):
 
     # -- distilled user profile (always-on injection) ------------------------
     def _fetch_profile(self) -> str:
-        """蒸馏出的用户画像(强版 distill_profile.py 每 N 小时滚动更新),常驻注入。
-        60s 缓存,失败静默。这是 deepmemory 现在最核心的价值:让脑子持续懂这个人。"""
-        now = time.time()
-        if self._profile_cache is not None and (now - self._profile_ts) < 60:
-            return self._profile_cache
-        block = ""
-        try:
+        with self._context_lock:
+            generation = self._select_context()
+            if generation is None:
+                return ""
+            if self._profile_cache is not None and time.monotonic() - self._profile_ts < 60:
+                return self._profile_cache
+            self._profile_request += 1
+            request_id = self._profile_request
             url = f"{self._url}/profile?space={urllib.parse.quote(self._space)}"
-            preq = urllib.request.Request(url, headers=(self._hdrs() or {}))
+            headers = self._hdrs() or {}
+        try:
+            preq = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(preq, timeout=2.5) as r:
                 body = r.read()
-            prof = (json.loads(body).get("profile") if body else "") or ""
-            block = prof.strip()
+            block = ((json.loads(body).get("profile") if body else "") or "").strip()
         except Exception:
-            block = self._profile_cache or ""   # 拿不到就沿用上次,别空
-        self._profile_cache = block
-        self._profile_ts = now
-        return block
+            # Expired profile data must not acquire a fresh TTL on failure.
+            return ""
+        with self._context_lock:
+            if generation != self._select_context() or request_id != self._profile_request:
+                return ""
+            self._profile_cache = block
+            self._profile_ts = time.monotonic()
+            return block
 
     def system_prompt_block(self) -> str:
+        with self._context_lock:
+            generation = self._select_context()
+            if generation is None:
+                return ""
         parts = [
-            "## 长期记忆(deepmemory)\n"
-            "你有跨对话/跨实例的长期记忆。每轮已把与当前消息相关的历史召回成一张「记忆仪表盘」注入上文——"
-            "每条标 类型(纠正/偏好/委派/变更/他说过/我答过)·新鲜度·来源实例·相关度·命中史(↻本会话第N次),"
-            "并标「✓当前事实」(经去重取代确认最新)、「⚡同槽多版本」(冲突对,以最新为准)与本轮召回体量。"
-            "「变更」条 = 某事实槽位的改动记录(何时由何改为何),回答\"之前是啥/什么时候换的\"以它为准。"
-            "这是把记忆状态摊开、由你自己判断取舍——采信序:纠正>偏好>他说过;"
-            "「✓当前事实」与「↻多次召回」优先加权;对低相关或标「N天/周/月前」的旧记忆保持警惕,"
-            "别不加辨别地照搬,也别瞎猜他的习惯。"
-            "跨 bot/跨会话接手任务时,认「交接」快照(结构化任务态:做到哪/卡在哪/下一道门),"
-            "别靠聊天流水召回拼凑任务进度;自己做完阶段性大活或要换手时,也写一张交接快照:"
-            f"curl -X POST {self._url}/handoff"
-            + (f" -H \"X-Mem-Token: $(cat {self._token_path})\"" if self._token_path else "")
-            + " -H 'Content-Type: application/json' "
-            "-d '{\"line\":\"产线名\",\"done\":\"做到哪\",\"next_gate\":\"下一道门\","
-            "\"blocked\":\"卡点\",\"context\":\"关键路径/命令\"}'(done/next_gate 必填,"
-            "同产线新快照自动取代旧的;读: GET /handoff?line=…)。"
-            "(同一产线可能另有后台 daemon 在跑,不要去干预它。)"
+            "## 长期记忆（deepmemory）\n" + self._RECALL_GUIDANCE
+            + "变更记录只描述历史变化。没有召回结果不代表从未发生。"
+              "交接时按原授权读取 /handoff 的任务快照，核对实际进度和在途任务。"
+              "写入快照时沿用原接口和身份，保留 done、next_gate 及已知卡点。"
         ]
         prof = self._fetch_profile()
         if prof:
-            parts.append(prof + "\n\n(以上画像由你和其它实例共同蒸馏、持续更新;据此贴合他、踩准红线,但别照本宣科地复述它。)")
-        return "\n\n".join(parts)
+            parts.append("## 历史画像（蒸馏摘要，可能过期）\n" + prof)
+        with self._context_lock:
+            return "\n\n".join(parts) if generation == self._select_context() else ""
 
     # -- agentic tools (deliberate search / save) ----------------------------
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         return []  # SDK-brain 不走宿主工具,已清空
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
+        """Legacy direct calls share the same binding. No tool is advertised."""
+        mismatch = '{"error": "memory context mismatch"}'
         try:
-            if tool_name == "deepmem_search":
-                q = (args.get("query") or "").strip()
-                if not q:
-                    return json.dumps({"error": "query is required"})
-                limit = max(1, min(int(args.get("limit", 8) or 8), 20))
-                res = _http_post(f"{self._url}/recall",
-                                 {"query": q, "limit": limit, "space": self._space},
-                                 self.RECALL_TIMEOUT, headers=self._hdrs()) or {}
+            with self._context_lock:
+                sid, arg_sid = kwargs.get("session_id"), args.get("session_id")
+                if sid and arg_sid and sid != arg_sid:
+                    return mismatch
+                generation = self._select_context(sid or arg_sid)
+                if generation is None:
+                    return mismatch
+                url, headers = self._url, self._hdrs()
+                payload = {"space": self._space}
+                if tool_name == "deepmem_search":
+                    q = (args.get("query") or "").strip()
+                    if not q:
+                        return '{"error": "query is required"}'
+                    payload.update(query=q, limit=max(1, min(int(args.get("limit") or 8), 20)))
+                    endpoint, timeout = "/recall", self.RECALL_TIMEOUT
+                elif tool_name == "deepmem_note":
+                    content = (args.get("content") or "").strip()
+                    if not content:
+                        return '{"error": "content is required"}'
+                    tag = (args.get("tag") or "note").strip()
+                    payload.update(text=content, instance=self._instance, machine=self._machine,
+                                   user_id=self._user_id, session_id=self._session_id,
+                                   role="note", kind="preference",
+                                   metadata={"tag": tag, "source": "deepmem_note"})
+                    endpoint, timeout = "/store", self.STORE_TIMEOUT
+                else:
+                    return '{"error": "unknown tool"}'
+            result = _http_post(url + endpoint, payload, timeout, headers=headers) or {}
+            with self._context_lock:
+                if generation != self._select_context():
+                    # An in-flight store may already have completed. Do not retry.
+                    return mismatch
+                if tool_name == "deepmem_note":
+                    return json.dumps({"saved": bool(result.get("ok")), "content": content,
+                                       "tag": tag}, ensure_ascii=False)
                 hits = []
-                for h in res.get("results", []):
-                    if (h.get("score") or 0) < self.RECALL_MIN_SCORE:
-                        continue
-                    hits.append({"text": (h.get("text") or "")[:400],
-                                 "role": h.get("role"), "when": h.get("ts_iso"),
-                                 "score": round(h.get("score") or 0, 3)})
-                return json.dumps({"query": q, "count": len(hits), "results": hits},
-                                  ensure_ascii=False)
-
-            if tool_name == "deepmem_note":
-                content = (args.get("content") or "").strip()
-                if not content:
-                    return json.dumps({"error": "content is required"})
-                tag = (args.get("tag") or "note").strip()
-                r = _http_post(f"{self._url}/store", {
-                    "text": content, "space": self._space, "instance": self._instance,
-                    "machine": self._machine, "user_id": self._user_id,
-                    "session_id": self._session_id, "role": "note",
-                    "kind": "preference", "metadata": {"tag": tag, "source": "deepmem_note"},
-                }, self.STORE_TIMEOUT, headers=self._hdrs())
-                ok = bool(r and r.get("ok"))
-                # drop recall cache so the new note can surface immediately
-                self._recall_cache.clear()
-                return json.dumps({"saved": ok, "content": content, "tag": tag},
-                                  ensure_ascii=False)
-
-            return json.dumps({"error": f"unknown tool {tool_name}"})
-        except Exception as e:
-            return json.dumps({"error": str(e)})
+                for h in self._eligible_hits(result.get("results") or []):
+                    p = self._metadata(h)
+                    hits.append({"text": h["text"][:400], "role": p.get("role"),
+                                 "when": p.get("ts_iso"), "instance": p.get("instance"),
+                                 "machine": p.get("machine"), "status": p.get("status"),
+                                 "fact_key": p.get("fact_key"), "score": h["score"],
+                                 "multiple_versions": bool(h.get("_multiple"))})
+                return json.dumps({"query": q, "count": len(hits), "results": hits,
+                                   "guidance": self._RECALL_GUIDANCE}, ensure_ascii=False)
+        except Exception:
+            return '{"error": "memory request failed"}'
 
     def shutdown(self) -> None:
         try:
